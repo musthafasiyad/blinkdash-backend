@@ -1,27 +1,162 @@
+const express = require('express');
+const cors = require('cors');
+const http = require('http');
+const { Server } = require('socket.io');
+const { Pool } = require('pg');
 
-const express=require('express');
-const cors=require('cors');
-const http=require('http');
-const {Pool}=require('pg');
-const {Server}=require('socket.io');
-const app=express();
-app.use(cors()); app.use(express.json());
-const pool=new Pool({connectionString:process.env.DATABASE_URL, ssl:{rejectUnauthorized:false}});
-const server=http.createServer(app);
-const io=new Server(server,{cors:{origin:'*'}});
-io.on('connection',s=>{console.log('connected',s.id)});
-const q=async(sql,p=[])=> (await pool.query(sql,p)).rows;
-app.get('/',(req,res)=>res.json({app:'BlinkDash Backend',status:'live'}));
-app.get('/health',async(req,res)=>{try{await q('select 1');res.json({ok:true,db:true})}catch(e){res.status(500).json({ok:false,error:e.message})}});
-app.get('/api/stores',async(req,res)=>res.json(await q('select * from stores order by name')));
-app.get('/api/employees',async(req,res)=>res.json(await q('select e.*,s.name store_name from employees e left join stores s on s.id=e.store_id order by e.name')));
-app.post('/api/employees',async(req,res)=>{const {emp_code,name,phone,role,store_id}=req.body;const r=await q('insert into employees(emp_code,name,phone,role,store_id) values($1,$2,$3,$4,$5) returning *',[emp_code,name,phone,role,store_id||null]);io.emit('employee:new',r[0]);res.json(r[0])});
-app.get('/api/orders',async(req,res)=>res.json(await q('select * from orders order by placed_at desc limit 100')));
-app.post('/api/orders',async(req,res)=>{const {order_code,store_id,total_amount}=req.body;const r=await q('insert into orders(order_code,store_id,total_amount) values($1,$2,$3) returning *',[order_code,store_id||null,total_amount||0]);io.emit('order:new',r[0]);res.json(r[0])});
-app.patch('/api/orders/:id/status',async(req,res)=>{const r=await q('update orders set status=$1 where id=$2 returning *',[req.body.status,req.params.id]);io.emit('order:update',r[0]);res.json(r[0])});
-app.get('/api/complaints',async(req,res)=>res.json(await q('select * from complaints order by created_at desc limit 100')));
-app.get('/api/inventory',async(req,res)=>res.json(await q('select i.*,p.name,p.sku from inventory i join products p on p.id=i.product_id limit 200')));
-app.get('/api/consignments',async(req,res)=>res.json(await q('select * from consignments order by created_at desc limit 100')));
-app.post('/api/attendance/scan',async(req,res)=>{const {employee_id,store_id}=req.body;const r=await q('insert into attendance(employee_id,store_id) values($1,$2) returning *',[employee_id,store_id||null]);io.emit('attendance:new',r[0]);res.json(r[0])});
-const PORT=process.env.PORT||3000;
-server.listen(PORT,()=>console.log('BlinkDash backend live on',PORT));
+const app = express();
+const server = http.createServer(app);
+
+app.use(cors());
+app.use(express.json({ limit: '2mb' }));
+
+const io = new Server(server, {
+  cors: { origin: '*', methods: ['GET', 'POST', 'PATCH'] }
+});
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false }
+});
+
+async function q(sql, params = []) {
+  const result = await pool.query(sql, params);
+  return result.rows;
+}
+
+// ---------- HEALTH ----------
+app.get('/', (req, res) => {
+  res.json({ ok: true, app: 'BlinkDash Backend' });
+});
+
+app.get('/health', async (req, res) => {
+  try {
+    await q('select 1');
+    res.json({ ok: true, database: 'connected' });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ ok: false, database: 'error' });
+  }
+});
+
+// ---------- EMPLOYEES ----------
+app.get('/api/employees', async (req, res) => {
+  try {
+    const { store_id } = req.query;
+    const rows = store_id
+      ? await q('select * from employees where store_id=$1 order by name', [store_id])
+      : await q('select * from employees order by name');
+    res.json(rows);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'employees load failed' });
+  }
+});
+
+app.post('/api/employees', async (req, res) => {
+  try {
+    const { emp_code, name, phone, role, store_id } = req.body;
+    if (!name || !role) {
+      return res.status(400).json({ error: 'name and role required' });
+    }
+    const roles = ['SM', 'ASM', 'CAPTAIN', 'PICKER', 'RIDER'];
+    const cleanRole = String(role).toUpperCase();
+    if (!roles.includes(cleanRole)) {
+      return res.status(400).json({ error: 'invalid role' });
+    }
+    const r = await q(
+      'insert into employees(emp_code,name,phone,role,store_id) values($1,$2,$3,$4,$5) returning *',
+      [emp_code || null, name.trim(), phone || null, cleanRole, store_id || null]
+    );
+    io.emit('employee:new', r[0]);
+    res.status(201).json(r[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'employee save failed' });
+  }
+});
+
+// ---------- ORDERS ----------
+app.get('/api/orders', async (req, res) => {
+  try {
+    const { store_id } = req.query;
+    const rows = store_id
+      ? await q('select * from orders where store_id=$1 order by placed_at desc limit 100', [store_id])
+      : await q('select * from orders order by placed_at desc limit 100');
+    res.json(rows);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'orders load failed' });
+  }
+});
+
+app.post('/api/orders', async (req, res) => {
+  try {
+    const { order_code, store_id, total_amount } = req.body;
+    if (!order_code) {
+      return res.status(400).json({ error: 'order_code required' });
+    }
+    const r = await q(
+      'insert into orders(order_code,store_id,total_amount) values($1,$2,$3) returning *',
+      [order_code, store_id || null, total_amount || 0]
+    );
+    io.emit('order:new', r[0]);
+    res.status(201).json(r[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'order save failed' });
+  }
+});
+
+app.patch('/api/orders/:id/status', async (req, res) => {
+  try {
+    const status = String(req.body.status || '').toUpperCase();
+    const allowed = ['PLACED','PICKING','PACKED','ASSIGNED','PICKED_UP','DELIVERED','CANCELLED'];
+    if (!allowed.includes(status)) {
+      return res.status(400).json({ error: 'invalid status' });
+    }
+    const r = await q(
+      'update orders set status=$1 where id=$2 returning *',
+      [status, req.params.id]
+    );
+    if (!r[0]) return res.status(404).json({ error: 'order not found' });
+    io.emit('order:updated', r[0]);
+    res.json(r[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'status update failed' });
+  }
+});
+
+// ---------- ATTENDANCE / QR SCAN ----------
+app.post('/api/attendance/scan', async (req, res) => {
+  try {
+    const { employee_id, store_id } = req.body;
+    if (!employee_id) {
+      return res.status(400).json({ error: 'employee_id required' });
+    }
+    const r = await q(
+      'insert into attendance(employee_id,store_id) values($1,$2) returning *',
+      [employee_id, store_id || null]
+    );
+    io.emit('attendance:new', r[0]);
+    res.status(201).json(r[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'attendance save failed' });
+  }
+});
+
+// ---------- SOCKET ----------
+io.on('connection', (socket) => {
+  console.log('connected:', socket.id);
+  socket.on('disconnect', () => console.log('disconnected:', socket.id));
+});
+
+// ---------- 404 + ERROR ----------
+app.use((req, res) => res.status(404).json({ error: 'route not found' }));
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log('BlinkDash backend running on port', PORT);
+});
